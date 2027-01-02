@@ -71,6 +71,30 @@ def match_lineups(pl: pd.DataFrame) -> dict[int, list[int]]:
     return out
 
 
+def prepare_for_upcoming(st: State, data: Data) -> None:
+    """Bring the final state to where the replay would have it for the next scheduled series.
+
+    * Season break: the replay regresses ratings when it meets a new season's first match, so before
+      that match is played the live forecasts must do it too, or they'd disagree with the backtest.
+    * Teams with no tier-one history (2027's open-qualifier teams) get the line-up from their latest
+      qualifier series, so players who have tier-one ratings bring them along."""
+    up = data.upcoming
+    if not len(up):
+        return
+    if len(data.matches) and up["year"].max() > data.matches["year"].iloc[-1]:
+        for mod in (st.selo, st.melo, st.pelo):
+            mod.new_year(int(up["year"].max()))
+    missing = {int(t) for c in ("team1_id", "team2_id") for t in up[c]} - {t for t, l in st.lineups.items() if l}
+    if not missing or data.t2_maps is None or not len(data.t2_maps):
+        return
+    for r in data.t2_maps.sort_values(["date", "match_id", "map_order"]).itertuples(index=False):
+        for side, t in ((1, r.team1_id), (2, r.team2_id)):
+            if t in missing:
+                l = data.t2_players.loc[(data.t2_players["game_id"] == r.game_id) & (data.t2_players["team"] == side), "player_id"]
+                if len(l) >= 5:
+                    st.lineups[int(t)] = l.tolist()[:5]
+
+
 def context_features(st, a, b, elo):
     """Match context. Interactions let the stack learn whether favourites are more or less
     reliable in a setting; all are antisymmetric so mirrored training rows stay valid."""
@@ -285,6 +309,7 @@ def run(data: Data, verbose=True, params=None, components_only=False):
         st.sched.update(b, m.date, n_maps)
         if len(veto_pool) >= 5:
             st.pool = sorted(set(veto_pool))
+    prepare_for_upcoming(st, data)
     st.rm.fit(pd.Timestamp.now().normalize() + pd.Timedelta(days=1))
     if st.rm_econ is not None:
         st.rm_econ.fit(pd.Timestamp.now().normalize() + pd.Timedelta(days=1))

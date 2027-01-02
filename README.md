@@ -32,11 +32,17 @@ node serve.mjs                          # http://localhost:8765
 
 ## Automatic updates
 
-A GitHub Action ([`.github/workflows/update.yml`](.github/workflows/update.yml)) runs daily at 09:17 UTC: it
+A GitHub Action ([`.github/workflows/update.yml`](.github/workflows/update.yml)) runs every six hours: it
 scrapes new results from vlr.gg, rebuilds every forecast, runs the tests, commits `site/data/`, and deploys the
 site to GitHub Pages. Run it on demand from the Actions tab ("Update forecasts" → Run workflow).
 The scraped database isn't committed; it lives in the Actions cache, and a run that finds no cache re-crawls
-everything (a few hours, one time).
+everything (a few hours, one time). The database is saved before the models are refit, so a failed rebuild never
+loses a crawl.
+
+Seasons roll over on their own: the scraper picks up next season's page from September, ratings regress once at the
+season break, and the Champions page switches to the new event when its groups are drawn. From 2027 each region has
+open qualifiers. Their early brackets are skipped; the last matches of the deciding ones are read only to learn the
+line-ups of teams that qualify, and never count as tier-one results.
 
 ### Running locally
 
@@ -85,7 +91,7 @@ backtest numbers on the site are honest out-of-sample results.
 | **Candidate signals** | Pistol strength, momentum, rest, workload, roster chemistry, experience and an economy-adjusted round model are computed online and tested by `pipeline/ablation.py`. None beat chance on validation, so none are in the stack; the site shows the results |
 | **More candidates** | Agent/map signals (map comfort, agent-pool depth, comp meta-alignment, map-specific form), host-region advantage, and favourite-reliability interactions (new patch, new act, internationals, elimination games). None beat noise |
 | **Experiments** | `pipeline/experiments.py`: series map-correlation term, temperature scaling, tier-2 (Challengers) priors for newcomers, Glicko-style K for new teams/players (`uncertainty`), recency-weighted stacking (`stack_recency`). Logged on the site with validation and holdout intervals; off unless adopted |
-| **Tournament sim** | Champions GSL groups + 8-team double elimination, 20,000 runs, honouring completed results |
+| **Tournament sim** | Latest Champions with a draw: GSL groups + 8-team double elimination, 20,000 runs, honouring completed results |
 
 ## Evaluation protocol
 

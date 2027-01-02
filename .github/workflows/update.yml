@@ -1,10 +1,10 @@
-# Daily: scrape new results from vlr.gg, rebuild forecasts, commit the site data, deploy to GitHub Pages.
+# Four times a day: scrape new results from vlr.gg, rebuild forecasts, commit the site data, deploy to GitHub Pages.
 # On pushes to main: just redeploy the site.
 name: Update forecasts
 
 on:
   schedule:
-    - cron: "17 9 * * *"     # 09:17 UTC daily (after the day's Asia/EMEA matches, before NA evening)
+    - cron: "17 3,9,15,21 * * *"   # every 6 hours; a run that finds nothing new changes nothing
   workflow_dispatch:
   push:
     branches: [main]
@@ -52,15 +52,21 @@ jobs:
             .venv/bin/python -m pipeline.scrape
           fi
 
-      - name: Scrape new results and rebuild forecasts
-        run: bash update.sh
+      - name: Scrape new results
+        timeout-minutes: 90
+        run: bash update.sh --scrape-only
 
+      # Saved before the rebuild: if that step fails or the runner dies, the crawl isn't lost.
       - name: Save database
         if: always() && hashFiles('data/vct.db') != ''
         uses: actions/cache/save@v4
         with:
           path: data/vct.db
           key: vct-db-${{ github.run_id }}
+
+      - name: Rebuild forecasts
+        timeout-minutes: 45
+        run: bash update.sh --build-only
 
       - name: Test
         run: .venv/bin/python -m pytest -q tests
@@ -70,7 +76,8 @@ jobs:
           git config user.name "vct-forecast-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add site/data site/logos
-          if git diff --cached --quiet; then
+          # status.json alone is just the "last checked" time: deploy it, don't commit it
+          if git diff --cached --quiet -- . ':(exclude)site/data/status.json'; then
             echo "No changes to commit"
           else
             git commit -q -m "Update forecasts $(date -u +%Y-%m-%d)"

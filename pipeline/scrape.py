@@ -6,7 +6,7 @@ disallows /search/auto and /rr/, neither of which we touch.
 
 Usage:
     python -m pipeline.scrape            # crawl all configured years
-    python -m pipeline.scrape --refresh  # also re-fetch event lists / upcoming matches
+    python -m pipeline.scrape --refresh  # re-read the current season(s): event lists, new results, upcoming matches
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import argparse
 import re
 import sqlite3
 import time
+from datetime import date
 from pathlib import Path
 
 import requests
@@ -24,7 +25,25 @@ CACHE = ROOT / "cache" / "html"
 DB_PATH = ROOT / "data" / "vct.db"
 BASE = "https://www.vlr.gg"
 UA = "Mozilla/5.0 (compatible; vct-predictor/0.1; personal research project)"
-YEARS = [2023, 2024, 2025, 2026]
+FIRST_YEAR = 2023
+
+
+def active_years(today: date | None = None) -> list[int]:
+    """Seasons whose vlr.gg page can still change. vlr.gg files off-season events under the coming
+    season from about October, and last season's stragglers finish in January."""
+    today = today or date.today()
+    years = [today.year]
+    if today.month == 1:
+        years.insert(0, today.year - 1)
+    if today.month >= 9:
+        years.append(today.year + 1)
+    return years
+
+
+def all_years(today: date | None = None) -> list[int]:
+    return list(range(FIRST_YEAR, active_years(today)[-1] + 1))
+
+
 DELAY = 1.1
 
 _session = requests.Session()
@@ -116,7 +135,7 @@ CREATE TABLE IF NOT EXISTS teams (
 );
 """
 
-REGION_PAT = [("Americas", "Americas"), ("EMEA", "EMEA"), ("Pacific", "Pacific"), ("China", "China")]
+REGION_PAT = [("America", "Americas"), ("EMEA", "EMEA"), ("Pacific", "Pacific"), ("China", "China")]
 
 
 def event_meta(name: str) -> tuple[str, str]:
@@ -132,6 +151,28 @@ def event_meta(name: str) -> tuple[str, str]:
         if k.lower() in n:
             return ("kickoff" if "kickoff" in n else "league"), r
     return "other", "International"
+
+
+def event_year(title: str, page_year: int) -> int:
+    """Season named in the title. vlr.gg lists some late-2026 events on its 2027 page, and the models
+    regress ratings whenever the season changes, so the page alone can't be trusted."""
+    m = re.search(r"\b(20\d\d)\b", title)
+    return int(m.group(1)) if m else page_year
+
+
+# From 2027 every region has open qualifiers, and vlr.gg lists them next to the main events.
+# They are amateur brackets with hundreds of matches: never tier one.
+OPEN_QUALIFIER_SYSTEM_FROM = 2027
+QUALIFIER_RE = re.compile(r"qualifier|last chance|national tournament|\b(?:kickoff|cups?(?: \d+)?|stage \d+) ?[-–:] ?\S", re.I)
+# Only the closing matches of a qualifier are read: enough to learn the line-ups of the teams that get through.
+QUALIFIER_TAIL = 24
+
+
+def qualifier_kind(title: str, page_year: int) -> str | None:
+    """None for a main event, 'open' for an early open bracket (skipped), 'closed' for a deciding one."""
+    if page_year < OPEN_QUALIFIER_SYSTEM_FROM or not QUALIFIER_RE.search(title):
+        return None
+    return "open" if "open qualifier" in title.lower() else "closed"
 
 
 # --------------------------------------------------------------------------- parsing
@@ -447,11 +488,12 @@ def store(con: sqlite3.Connection, m: dict, region: str | None) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--refresh", action="store_true", help="re-fetch event lists and non-final matches")
-    ap.add_argument("--years", type=int, nargs="*", default=YEARS)
+    ap.add_argument("--years", type=int, nargs="*", help="default: every season, or with --refresh the current one(s)")
     ap.add_argument("--no-economy", action="store_true", help="skip the per-round economy pages")
     ap.add_argument("--tier2", action="store_true", help="also crawl Challengers/Ascension events")
     ap.add_argument("--only-tier2", action="store_true", help="crawl only Challengers/Ascension events")
     args = ap.parse_args()
+    years = args.years or (active_years() if args.refresh else all_years())
 
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(DB_PATH, timeout=120)
@@ -464,12 +506,21 @@ def main() -> None:
     done = {r[0] for r in con.execute("SELECT match_id FROM matches WHERE status='completed'")}
     known_status = dict(con.execute("SELECT event_id, status FROM events"))
 
-    for year in ([] if args.only_tier2 else args.years):
-        events = parse_year_events(year, force=args.refresh)
+    for year in ([] if args.only_tier2 else years):
+        try:
+            events = parse_year_events(year, force=args.refresh)
+        except FileNotFoundError:
+            print(f"[{year}] no season page yet", flush=True)
+            continue
         for eid, name, ev_status, country in events:
             tier, region = event_meta(name)
+            qualifier = qualifier_kind(name, year)
+            if qualifier:
+                tier = "t2"  # informs line-ups, never scored or rated as a tier-one result
             con.execute("INSERT OR REPLACE INTO events (event_id, year, name, tier, region, status, country) VALUES (?,?,?,?,?,?,?)",
-                        (eid, year, name, tier, region, ev_status, country))
+                        (eid, event_year(name, year), name, tier, region, ev_status, country))
+            if qualifier == "open" or (qualifier and ev_status == "completed" and known_status.get(eid) == "completed"):
+                continue
             # Re-read an event's match list only while it can still change: not yet completed,
             # or completed since we last looked (one final read picks up the last results).
             ev_force = args.refresh and not (ev_status == "completed" and known_status.get(eid) == "completed")
@@ -480,6 +531,8 @@ def main() -> None:
             except FileNotFoundError:
                 continue
             print(f"[{year}] {name}: {len(items)} matches", flush=True)
+            if qualifier:
+                items = [it for it in items if "completed" in it["status"]][-QUALIFIER_TAIL:]
             team_region = region if region != "International" else None
             for it in items:
                 mid = it["match_id"]

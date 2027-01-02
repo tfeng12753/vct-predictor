@@ -1,4 +1,5 @@
 #!/bin/bash
+# Usage: update.sh [--scrape-only | --build-only]   (default: both)
 # Pull the latest VCT results from vlr.gg and rebuild the forecasts when anything changed.
 # Safe to run on a schedule (see scheduler/install.sh): runs never overlap, each run costs
 # ~10 requests to vlr.gg, and the models are only refit when the data actually changed.
@@ -7,7 +8,8 @@ DIR="$(cd "$(dirname "$0")" && pwd -P)"
 cd "$DIR"
 PY="$DIR/.venv/bin/python"
 LOCK="$DIR/cache/update.lock"
-FP="$DIR/cache/fingerprint"
+FP="$DIR/site/data/fingerprint.txt"   # committed, so scheduled cloud runs can tell nothing changed
+MODE="${1:-all}"
 mkdir -p "$DIR/cache" "$DIR/site/data"
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
@@ -27,17 +29,18 @@ status() {  # heartbeat the site reads: when vlr.gg was last checked and whether
   printf '{"checked_at":"%s","ok":%s,"message":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" > "$DIR/site/data/status.json"
 }
 
-YEARS="$(date +%Y)"
-[ "$(date +%m)" = "01" ] && YEARS="$(( $(date +%Y) - 1 )) $YEARS"   # finish last season's events in January
-
-log "checking vlr.gg ($YEARS)"
-if ! "$PY" -m pipeline.scrape --refresh --years $YEARS; then
-  log "scrape failed"; status false "Could not reach vlr.gg"; exit 1
+if [ "$MODE" != "--build-only" ]; then
+  log "checking vlr.gg"
+  if ! "$PY" -m pipeline.scrape --refresh; then
+    log "scrape failed"; status false "Could not reach vlr.gg"; exit 1
+  fi
+  [ "$MODE" = "--scrape-only" ] && exit 0
 fi
 
-# fingerprint: completed results + scheduled pairings; refit only when it changes
-NEW_FP="$(sqlite3 "$DIR/data/vct.db" "SELECT match_id, status, team1_id, team2_id, score1, score2, date FROM matches
-          WHERE status != 'completed' OR match_id IN (SELECT match_id FROM econ_done) ORDER BY match_id" | shasum | cut -c1-16)"
+# fingerprint: completed results + scheduled pairings; refit only when it changes. The date and the
+# pipeline's own code are included, so there is one rebuild a day and one after every model change.
+NEW_FP="$({ date -u +%F; cat "$DIR"/pipeline/*.py; sqlite3 "$DIR/data/vct.db" "SELECT match_id, status, team1_id, team2_id, score1, score2, date FROM matches
+          WHERE status != 'completed' OR match_id IN (SELECT match_id FROM econ_done) ORDER BY match_id"; } | shasum | cut -c1-16)"
 if [ -f "$FP" ] && [ "$(cat "$FP")" = "$NEW_FP" ] && [ -f "$DIR/site/data/meta.json" ]; then
   log "no changes; forecasts are current"
   status true "No new results"

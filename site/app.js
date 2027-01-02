@@ -106,7 +106,8 @@ function route(keepScroll = false) {
 
 // ------------------------------------------------------------------ views: home
 function nextMatches() {
-  return DATA.upcoming.filter((u) => u.status !== "completed").sort((a, b) => a.date.localeCompare(b.date));
+  const cutoff = Date.now() - 864e5;   // a series that started over a day ago is no longer "next"
+  return DATA.upcoming.filter((u) => u.status !== "completed" && parseD(u.date) > cutoff).sort((a, b) => a.date.localeCompare(b.date));
 }
 
 function duel(u, opts = {}) {
@@ -132,11 +133,19 @@ function verdict(u) {
   return `<span class="verdict ${c.cls}">${c.cls === "c0" ? "Toss-up" : `${esc(fav.tag || fav.name)}: ${c.label.toLowerCase()}`}</span>`;
 }
 
+const focusDone = () => DATA.meta.focus_done ?? DATA.tournament.teams.some((t) => t.champion === 1);
+
+// Teams with almost no tier-one history get near-default ratings, so say so next to the number.
+function newTeamNote(u) {
+  const fresh = [T(u.t1), T(u.t2)].filter((t) => t.new);
+  return fresh.length ? `${joinList(fresh.map((t) => esc(t.name)))} ${fresh.length > 1 ? "have" : "has"} little or no tier-one history, so this forecast rests on thin evidence.` : "";
+}
+
 function home() {
   const ups = nextMatches();
   const hero = ups[0];
   const days = d3.groups(ups, (u) => localDayKey(u.date));
-  const tour = DATA.tournament.teams.slice(0, 8);
+  const tour = focusDone() ? [] : DATA.tournament.teams.slice(0, 8);   // no odds for an event that is over
   const m = DATA.meta;
   const st = DATA.status;
   const lastCheckH = st ? (Date.now() - new Date(st.checked_at)) / 36e5 : null;
@@ -150,7 +159,7 @@ function home() {
         <span>${esc(hero.event)}</span><span>${esc(cleanSeries(hero.series))}</span>
         <span>Best of ${hero.best_of}</span><span>${fmtDay(hero.date)}, ${fmtTime(hero.date)}</span></div>
       ${duel(hero)}
-      <p class="note">Chance to win the series, before the map veto. <a href="#/match/${hero.match_id}">See the map-by-map breakdown</a></p>
+      <p class="note">Chance to win the series, before the map veto. ${newTeamNote(hero)} <a href="#/match/${hero.match_id}">See the map-by-map breakdown</a></p>
     </section>` : `<section class="page-head"><h1>No scheduled matches</h1>
       <p class="lede">vlr.gg has no upcoming tier-one series with both teams decided. Try the <a href="#/lab">matchup lab</a>.</p></section>`}
 
@@ -160,7 +169,7 @@ function home() {
       <div class="day"><div class="day-label">${fmtDay(day)}</div>
       ${list.map(fixtureRow).join("")}</div>`).join("")}</div>` : ""}
 
-    ${tour.length ? `<h2>Champions 2026 title odds</h2>
+    ${tour.length ? `<h2>${esc(m.focus_event_name.replace(/^Valorant /, ""))} title odds</h2>
     <p class="note">From ${DATA.tournament.sims.toLocaleString()} simulations of the rest of the event. <a href="#/champions">Full bracket odds</a></p>
     <div class="chart" id="title-chart"></div>` : ""}
 
@@ -225,7 +234,7 @@ function fixtureRow(u) {
     <span class="side">${logo(a, "sm")}<span>${esc(a.name)}</span></span>
     <span><span class="odds"><span class="num ${u.p1 >= .5 ? "fav" : "dog"}">${pctN(u.p1)}</span>${tug(u.p1, "thin")}<span class="num ${u.p1 < .5 ? "fav" : "dog"}">${pctN(1 - u.p1)}</span></span></span>
     <span class="side r"><span>${esc(b.name)}</span>${logo(b, "sm")}</span>
-    <span class="stage">${esc(cleanSeries(u.series).split(": ").pop())}, Bo${u.best_of}<br><span class="conf ${confidence(u.p1).cls}">${confidence(u.p1).label}</span></span>
+    <span class="stage">${esc(cleanSeries(u.series).split(": ").pop())}, Bo${u.best_of}<br><span class="conf ${confidence(u.p1).cls}">${confidence(u.p1).label}</span>${newTeamNote(u) ? `<br><span title="${newTeamNote(u)}">new team</span>` : ""}</span>
   </a>`;
 }
 
@@ -261,6 +270,7 @@ function match(id) {
         <span>Best of ${u.best_of}</span><span>${fmtDay(u.date)}, ${fmtTime(u.date)}</span>
         <span><a href="https://www.vlr.gg/${u.match_id}">Match page on vlr.gg</a></span></div>
       ${duel(u)}
+      ${newTeamNote(u) ? `<p class="note"><strong>New to tier one.</strong> ${newTeamNote(u)}</p>` : ""}
       ${storyline(u)}
       <p class="note">Series Elo alone would say ${pct(u.p1_elo)} for ${esc(a.name)}. The full model also weighs map pools, attack and defence by map, current rosters, and how each team tends to veto. <a href="#/lab/${u.t1}-${u.t2}-${u.best_of}">Open this matchup in the lab</a></p>
     </section>
@@ -475,8 +485,8 @@ function champions() {
   const hits = resolved.filter((r) => (r.p1 >= .5) === (r.win1 === 1)).length;
   main().innerHTML = `
     <section class="page-head">
-      <h1>Valorant Champions 2026</h1>
-      <p class="lede">Every team's chance of reaching each stage. We play out the remaining bracket ${tr.sims.toLocaleString()} times, simulating each series' map veto and maps. Results already played are locked in.</p>
+      <h1>${esc(DATA.meta.focus_event_name)}</h1>
+      <p class="lede">${focusDone() ? "This event is finished. The next Champions appears here once its groups are drawn. " : ""}Every team's chance of reaching each stage. We play out the remaining bracket ${tr.sims.toLocaleString()} times, simulating each series' map veto and maps. Results already played are locked in.</p>
     </section>
     <div class="table-wrap"><table id="tour-table">
       <thead><tr><th>Team</th><th>Group</th><th class="r">Wins group</th>${cols.map(([, l]) => `<th class="r">${l}</th>`).join("")}</tr></thead>
@@ -594,7 +604,7 @@ function team(id) {
   main().innerHTML = `
     <section class="page-head">
       <div style="display:flex;align-items:center;gap:16px">${logo(t)}<h1>${esc(t.name)}</h1></div>
-      <p class="lede">${esc(t.region)}. Ranked ${t.rank} of ${DATA.teams.length} active tier-one teams. Last played ${fmtDate(t.last_played)}.</p>
+      <p class="lede">${esc(t.region)}. Ranked ${t.rank} of ${DATA.teams.length} active tier-one teams. ${t.last_played ? `Last played ${fmtDate(t.last_played)}.` : "No tier-one series yet."}</p>
       <div class="kv">
         <div><span class="num">${pct(t.power, 1)}</span><span>expected map win rate vs field</span></div>
         <div><span class="num">${t.map_elo}</span><span>map Elo</span></div>

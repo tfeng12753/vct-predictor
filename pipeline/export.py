@@ -23,7 +23,21 @@ from .tournament import simulate as simulate_tournament
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "site" / "data"
 ACTIVE_DAYS = 300
-FOCUS_EVENT = 2766  # Valorant Champions 2026
+NEW_TEAM_MAPS = 10      # fewer tier-one maps than this: the site marks the forecast as low-evidence
+
+
+def pick_focus_event(matches: pd.DataFrame) -> tuple[int, str] | None:
+    """(id, name) of the Champions to simulate: the newest one whose group openings are all drawn.
+
+    `matches` has one row per scraped match with event_id, event, tier, date, series and team ids."""
+    from .tournament import classify
+    best = None
+    for (eid, name), g in matches[matches["tier"] == "champions"].groupby(["event_id", "event"]):
+        drawn = [c for c, a, b in zip(g["series"], g["team1_id"], g["team2_id"])
+                 if classify(c or "")[0] == "opening" and classify(c or "")[1] and pd.notna(a) and pd.notna(b)]
+        if len(drawn) >= 8 and (best is None or g["date"].max() > best[0]):
+            best = (g["date"].max(), int(eid), name)
+    return best[1:] if best else None
 
 FEATURE_LABELS = {
     "f_elo": "Map Elo", "f_round": "Round model (atk/def by map)",
@@ -177,7 +191,10 @@ def main():
 
     # ---- active teams & pairwise tables
     active = [t for t, d in st.last_played.items() if (now - d).days <= ACTIVE_DAYS]
-    upcoming = data.upcoming[data.upcoming["date"] >= now - pd.Timedelta(days=1)]
+    # Measured from today as well as from the last result: if results stop arriving, series whose
+    # start time has passed must not linger on the site as "upcoming".
+    today = pd.Timestamp.now(tz="America/New_York").tz_localize(None)
+    upcoming = data.upcoming[data.upcoming["date"] >= max(now - pd.Timedelta(days=1), today - pd.Timedelta(days=1))]
     for t in set(upcoming["team1_id"]) | set(upcoming["team2_id"]):
         if t not in active:
             active.append(t)
@@ -259,6 +276,8 @@ def main():
 
     pl = data.players
     pname = pl.groupby("player_id")["player"].last().to_dict()
+    if data.t2_players is not None and len(data.t2_players):
+        pname = {**data.t2_players.groupby("player_id")["player"].last().to_dict(), **pname}
     recent_pl = pl[pl["date"] >= now - pd.Timedelta(days=120)]
     agents = recent_pl.groupby("player_id")["agent"].agg(lambda s: [a for a, _ in Counter(s.dropna()).most_common(3)]).to_dict()
 
@@ -266,6 +285,7 @@ def main():
     for d, t, rating in st.melo.history:
         hist_by_team[t].append((d, rating))
 
+    t1_maps = Counter(data.maps["team1_id"]) + Counter(data.maps["team2_id"])
     extras = insights.team_extras(data, maps_df, active)
     teams_out = []
     ranked = sorted(active, key=lambda t: -power[t])
@@ -314,6 +334,8 @@ def main():
             **extras.get(int(t), {}),
             "rest_days": r((now - st.last_played[t]).total_seconds() / 86400, 1) if t in st.last_played else None,
             "chemistry": r(st.chem.get(st.lineups.get(t, [])), 3),
+            "t1_maps": int(t1_maps.get(t, 0)),
+            "new": bool(t1_maps.get(t, 0) < NEW_TEAM_MAPS),
             "last_played": st.last_played[t].strftime("%Y-%m-%d") if t in st.last_played else None,
         })
 
@@ -352,13 +374,16 @@ def main():
             "components": [{"model": k, "p1": r(v)} for k, v in comp.items()],
         })
 
-    # ---- tournament simulation (Champions 2026)
-    em = data.matches[data.matches["event_id"] == FOCUS_EVENT]
+    # ---- tournament simulation (latest Champions with a draw)
     import sqlite3
     from .scrape import DB_PATH
     con = sqlite3.connect(DB_PATH)
-    ev_all = pd.read_sql_query("SELECT * FROM matches WHERE event_id=?", con, params=(FOCUS_EVENT,))
+    champs = pd.read_sql_query("SELECT m.*, e.name AS event, e.tier FROM matches m JOIN events e USING(event_id) "
+                               "WHERE e.tier='champions'", con)
     con.close()
+    focus_event, focus_name = pick_focus_event(champs) or (None, None)
+    em = data.matches[data.matches["event_id"] == focus_event]
+    ev_all = champs[champs["event_id"] == focus_event]
     from .tournament import classify
     groups = defaultdict(set)
     for row in ev_all.itertuples(index=False):
@@ -434,8 +459,8 @@ def main():
         "counts": {"series": int(len(data.matches)), "maps": int(len(data.maps)), "rounds": int(len(data.rounds)),
                    "player_maps": int(len(data.players)), "events": int(data.matches["event_id"].nunique()),
                    "teams": int(len(active))},
-        "pool": pool, "focus_event": FOCUS_EVENT,
-        "focus_event_name": ev_all["series"].iloc[0] if False else "Valorant Champions 2026",
+        "pool": pool, "focus_event": focus_event, "focus_event_name": focus_name,
+        "focus_done": bool(len(ev_all)) and bool((ev_all["status"] == "completed").all()),
     }
     write("meta.json", meta)
     write("teams.json", teams_out)
